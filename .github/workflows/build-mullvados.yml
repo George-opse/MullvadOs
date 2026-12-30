@@ -1,0 +1,138 @@
+name: Build MullvadOS ISO
+on: workflow_dispatch
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Write the build recipe
+        run: |
+          mkdir -p os
+          cat > os/build.sh <<'BUILD'
+          #!/bin/bash
+          set -euo pipefail
+          apt-get update
+          apt-get install -y live-build
+          mkdir -p /tmp/lb && cd /tmp/lb
+
+          lb config \
+            --distribution trixie \
+            --architectures amd64 \
+            --archive-areas "main contrib non-free-firmware" \
+            --binary-images iso-hybrid \
+            --debian-installer none \
+            --iso-volume MullvadOS \
+            --image-name mullvados
+
+          cat > config/package-lists/os.list.chroot <<'PKGS'
+          xfce4
+          xfce4-terminal
+          xfce4-whiskermenu-plugin
+          xfce4-pulseaudio-plugin
+          lightdm
+          xorg
+          network-manager-gnome
+          pipewire-audio
+          thunar-archive-plugin
+          mousepad
+          ristretto
+          sudo
+          curl
+          ca-certificates
+          extrepo
+          calamares
+          calamares-settings-debian
+          firmware-linux
+          firmware-iwlwifi
+          firmware-realtek
+          firmware-atheros
+          firmware-brcm80211
+          PKGS
+
+          cat > config/hooks/normal/9000-mullvados.hook.chroot <<'HOOK'
+          #!/bin/sh
+          set -eu
+          # Mullvad VPN, from Mullvad's own repository
+          curl -fsSLo /usr/share/keyrings/mullvad-keyring.asc https://repository.mullvad.net/deb/mullvad-keyring.asc
+          echo "deb [signed-by=/usr/share/keyrings/mullvad-keyring.asc arch=amd64] https://repository.mullvad.net/deb/stable stable main" > /etc/apt/sources.list.d/mullvad.list
+          # LibreWolf
+          extrepo enable librewolf
+          apt-get update
+          apt-get install -y mullvad-vpn librewolf
+          apt-get purge -y firefox-esr || true
+
+          sed -i 's/^PRETTY_NAME=.*/PRETTY_NAME="MullvadOS"/' /usr/lib/os-release
+
+          # No window effects
+          d=/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml
+          mkdir -p "$d"
+          cat > "$d/xfwm4.xml" <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+            </property>
+          </channel>
+          XML
+
+          cat > /usr/local/bin/mullvados-wallpaper <<'WALL'
+          #!/bin/sh
+          # Runs at the first login only, so you can change the wallpaper later
+          mark="$HOME/.config/mullvados-wallpaper-set"
+          [ -e "$mark" ] && exit 0
+          sleep 3
+          img=/usr/share/backgrounds/mullvados/wallpaper.jpg
+          for m in $(xrandr | awk '/ connected/ {print $1}'); do
+              p="/backdrop/screen0/monitor$m/workspace0"
+              xfconf-query -c xfce4-desktop -p "$p/last-image" -n -t string -s "$img"
+              xfconf-query -c xfce4-desktop -p "$p/image-style" -n -t int -s 4
+              xfconf-query -c xfce4-desktop -p "$p/color-style" -n -t int -s 0
+              xfconf-query -c xfce4-desktop -p "$p/rgba1" -n -t double -t double -t double -t double -s 0 -s 0 -s 0 -s 1
+          done
+          mkdir -p "$HOME/.config" && touch "$mark"
+          WALL
+          chmod 755 /usr/local/bin/mullvados-wallpaper
+          mkdir -p /etc/xdg/autostart /etc/lightdm/lightdm-gtk-greeter.conf.d
+          printf '[Desktop Entry]\nType=Application\nName=MullvadOS wallpaper\nExec=/usr/local/bin/mullvados-wallpaper\nOnlyShowIn=XFCE;\n' > /etc/xdg/autostart/mullvados-wallpaper.desktop
+          printf '[greeter]\nbackground=/usr/share/backgrounds/mullvados/wallpaper.jpg\n' > /etc/lightdm/lightdm-gtk-greeter.conf.d/50-mullvados.conf
+
+          cat > /usr/local/bin/mullvados-vpn <<'VPN'
+          #!/bin/bash
+          # Log in to Mullvad, connect, then switch on the privacy settings
+          set -euo pipefail
+          if ! mullvad account get >/dev/null 2>&1 || mullvad account get | grep -qi 'not logged in'; then
+              read -rsp "Mullvad account number (hidden while typing): " number; echo
+              mullvad account login "${number// /}"
+          fi
+          mullvad lan set allow
+          mullvad dns set default --block-ads --block-trackers --block-malware
+          mullvad connect --wait
+          mullvad auto-connect set on
+          mullvad lockdown-mode set on
+          mullvad status
+          VPN
+          chmod 755 /usr/local/bin/mullvados-vpn
+          HOOK
+          chmod 755 config/hooks/normal/9000-mullvados.hook.chroot
+
+          mkdir -p config/includes.chroot/usr/share/backgrounds/mullvados
+          cp /os/wallpaper.jpg config/includes.chroot/usr/share/backgrounds/mullvados/
+
+          lb build
+          cp mullvados-*.iso /os/MullvadOS.iso
+          BUILD
+
+      - name: Get the wallpaper
+        run: curl -fsSL -o os/wallpaper.jpg "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/wallpaper.jpg"
+
+      - name: Build the ISO (takes a while)
+        run: docker run --rm --privileged -v "$PWD/os:/os" debian:trixie bash /os/build.sh
+
+      - name: Offer the ISO for download
+        uses: actions/upload-artifact@v7
+        with:
+          name: MullvadOS
+          path: os/MullvadOS.iso
+          compression-level: 0
+          if-no-files-found: error
